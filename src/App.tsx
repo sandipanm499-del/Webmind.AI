@@ -143,7 +143,7 @@ export default function App() {
     } catch {
       // Ignore
     }
-    return window.matchMedia && window.matchMedia('(prefers-color-scheme: dark)').matches ? 'dark' : 'light';
+    return 'light';
   });
 
   // Voice state
@@ -222,15 +222,41 @@ export default function App() {
     }
   }, [voiceAge]);
 
-  const scrollDown = () => {
-    if (feedRef.current) {
-      feedRef.current.scrollTo({ top: feedRef.current.scrollHeight, behavior: 'smooth' });
+  const scrollRafRef = useRef<number | null>(null);
+  const isPinnedToBottomRef = useRef(true);
+
+  const handleFeedScroll = () => {
+    if (!feedRef.current) return;
+    const { scrollTop, scrollHeight, clientHeight } = feedRef.current;
+    // Pinned if user is within 80px from bottom
+    isPinnedToBottomRef.current = scrollHeight - scrollTop - clientHeight < 80;
+  };
+
+  const scrollToBottom = (instant = false) => {
+    if (!feedRef.current) return;
+    if (!isPinnedToBottomRef.current && !instant) return;
+
+    if (instant) {
+      if (scrollRafRef.current) cancelAnimationFrame(scrollRafRef.current);
+      scrollRafRef.current = null;
+      feedRef.current.scrollTop = feedRef.current.scrollHeight;
+      return;
     }
+
+    if (scrollRafRef.current !== null) return;
+    scrollRafRef.current = requestAnimationFrame(() => {
+      if (feedRef.current && isPinnedToBottomRef.current) {
+        feedRef.current.scrollTop = feedRef.current.scrollHeight;
+      }
+      scrollRafRef.current = null;
+    });
   };
 
   useEffect(() => {
-    scrollDown();
-  }, [history, busy]);
+    if (!busy) {
+      scrollToBottom(false);
+    }
+  }, [chats, activeId]);
 
   // Real-time Text-to-Speech Engine
   const stopSpeech = () => {
@@ -306,6 +332,8 @@ export default function App() {
     const newHistory = [...history, userMsg, botPlaceholder];
     setHistory(newHistory);
     setInputVal('');
+    isPinnedToBottomRef.current = true;
+    scrollToBottom(true);
 
     if (textareaRef.current) {
       textareaRef.current.style.height = 'auto';
@@ -364,6 +392,7 @@ export default function App() {
               }
               return updated;
             });
+            scrollToBottom(false);
           } else if (ev === 'sources') {
             sources = safeSources(data);
             setHistory(prev => {
@@ -374,6 +403,7 @@ export default function App() {
               }
               return updated;
             });
+            scrollToBottom(false);
           } else if (ev === 'token') {
             answer += data.text || '';
             setHistory(prev => {
@@ -388,7 +418,7 @@ export default function App() {
               }
               return updated;
             });
-            scrollDown();
+            scrollToBottom(false);
           } else if (ev === 'error') {
             throw new Error(data.text || 'Processing error');
           }
@@ -411,6 +441,7 @@ export default function App() {
         }
         return updated;
       });
+      scrollToBottom(false);
 
       if (autoVoice && answer) {
         speakShortBrief(trimmed, answer, botMsgIndex);
@@ -511,6 +542,8 @@ export default function App() {
     setActiveId(id);
     setHistory(c.msgs);
     closeSideOnMobile();
+    isPinnedToBottomRef.current = true;
+    setTimeout(() => scrollToBottom(true), 40);
   };
 
   const deleteChat = (id: string) => {
@@ -646,16 +679,31 @@ export default function App() {
               className="icon"
               onClick={() => setTheme(t => (t === 'dark' ? 'light' : 'dark'))}
               aria-label="Switch theme"
+              title={theme === 'dark' ? 'Switch to light mode' : 'Switch to dark mode'}
             >
-              <svg width="20" height="20" viewBox="0 0 24 24" fill="none" stroke="currentColor" strokeWidth="1.8" strokeLinecap="round">
-                <path d="M21 12.8A9 9 0 1 1 11.2 3 7 7 0 0 0 21 12.8z" />
-              </svg>
+              {theme === 'dark' ? (
+                <svg width="20" height="20" viewBox="0 0 24 24" fill="none" stroke="currentColor" strokeWidth="1.8" strokeLinecap="round" strokeLinejoin="round">
+                  <circle cx="12" cy="12" r="5" />
+                  <line x1="12" y1="1" x2="12" y2="3" />
+                  <line x1="12" y1="21" x2="12" y2="23" />
+                  <line x1="4.22" y1="4.22" x2="5.64" y2="5.64" />
+                  <line x1="18.36" y1="18.36" x2="19.78" y2="19.78" />
+                  <line x1="1" y1="12" x2="3" y2="12" />
+                  <line x1="21" y1="12" x2="23" y2="12" />
+                  <line x1="4.22" y1="19.78" x2="5.64" y2="18.36" />
+                  <line x1="18.36" y1="5.64" x2="19.78" y2="4.22" />
+                </svg>
+              ) : (
+                <svg width="20" height="20" viewBox="0 0 24 24" fill="none" stroke="currentColor" strokeWidth="1.8" strokeLinecap="round">
+                  <path d="M21 12.8A9 9 0 1 1 11.2 3 7 7 0 0 0 21 12.8z" />
+                </svg>
+              )}
             </button>
           </div>
         </header>
 
         {/* Feed Container */}
-        <main id="feed" ref={feedRef} aria-live="polite">
+        <main id="feed" ref={feedRef} onScroll={handleFeedScroll} aria-live="polite">
           <div className="col">
             {history.length === 0 ? (
               <div className="hero" id="hero">
@@ -704,24 +752,49 @@ export default function App() {
                       )}
 
                       {msg.content && (
-                        <div
-                          className="body"
-                          dangerouslySetInnerHTML={{ __html: renderMarkdown(msg.content, sources) }}
-                        />
+                        <div className="body">
+                          <span dangerouslySetInnerHTML={{ __html: renderMarkdown(msg.content, sources) }} />
+                          {busy && isLatest && <span className="cursor-blink" aria-hidden="true" />}
+                        </div>
                       )}
 
                       {sources.length > 0 && (
-                        <div className="srcs">
-                          <div className="label">Sources</div>
-                          {sources.map(s => (
-                            <a key={s.id} className="src" href={s.url} target="_blank" rel="noopener noreferrer">
-                              <div className="ico">{(s.domain || '?')[0].toUpperCase()}</div>
-                              <div className="t">
-                                <strong>{s.title || s.domain}</strong>
-                                <small>{s.domain}</small>
-                              </div>
-                            </a>
-                          ))}
+                        <div className="compact-sources">
+                          <div className="compact-sources-head">
+                            <svg width="12" height="12" viewBox="0 0 24 24" fill="none" stroke="currentColor" strokeWidth="2" strokeLinecap="round" strokeLinejoin="round">
+                              <circle cx="12" cy="12" r="10" />
+                              <line x1="2" y1="12" x2="22" y2="12" />
+                              <path d="M12 2a15.3 15.3 0 0 1 4 10 15.3 15.3 0 0 1-4 10 15.3 15.3 0 0 1 4-10z" />
+                            </svg>
+                            <span>Sources</span>
+                            <span className="compact-sources-count">{sources.length}</span>
+                          </div>
+                          <div className="compact-sources-list">
+                            {sources.map(s => {
+                              const cleanDomain = (s.domain || '').replace(/^www\./, '');
+                              return (
+                                <a
+                                  key={s.id}
+                                  className="compact-source-chip"
+                                  href={s.url}
+                                  target="_blank"
+                                  rel="noopener noreferrer"
+                                  title={`${s.title || cleanDomain} (${s.url})`}
+                                >
+                                  <span className="source-index">{s.id}</span>
+                                  <img
+                                    src={`https://www.google.com/s2/favicons?domain=${encodeURIComponent(cleanDomain)}&sz=32`}
+                                    alt=""
+                                    className="source-fav"
+                                    onError={e => {
+                                      (e.currentTarget as HTMLElement).style.display = 'none';
+                                    }}
+                                  />
+                                  <span className="source-name">{cleanDomain || s.title}</span>
+                                </a>
+                              );
+                            })}
+                          </div>
                         </div>
                       )}
 
@@ -768,20 +841,34 @@ export default function App() {
         {/* Message Input Form */}
         <form id="form" onSubmit={handleSubmit}>
           <div className="box">
-            <textarea
-              ref={textareaRef}
-              id="input"
-              rows={1}
-              value={inputVal}
-              onChange={handleInputChange}
-              onKeyDown={handleKeyDown}
-              placeholder="Ask anything…"
-              aria-label="Message"
-            />
-            <div className="row">
-              <span className="hint">Enter to send · Shift+Enter for a new line</span>
-              <button id="send" type="submit" disabled={!busy && !inputVal.trim()} aria-label={busy ? 'Stop' : 'Send'}>
-                {busy ? '■' : '↑'}
+            <div className="input-row">
+              <textarea
+                ref={textareaRef}
+                id="input"
+                rows={1}
+                value={inputVal}
+                onChange={handleInputChange}
+                onKeyDown={handleKeyDown}
+                placeholder="Ask anything…"
+                aria-label="Message"
+              />
+              <button
+                id="send"
+                type="submit"
+                disabled={!busy && !inputVal.trim()}
+                aria-label={busy ? 'Stop generating' : 'Send message'}
+                title={busy ? 'Stop generating' : 'Send message (Enter)'}
+              >
+                {busy ? (
+                  <svg width="12" height="12" viewBox="0 0 24 24" fill="currentColor">
+                    <rect x="5" y="5" width="14" height="14" rx="2" />
+                  </svg>
+                ) : (
+                  <svg width="18" height="18" viewBox="0 0 24 24" fill="none" stroke="currentColor" strokeWidth="2.5" strokeLinecap="round" strokeLinejoin="round">
+                    <line x1="12" y1="19" x2="12" y2="5" />
+                    <polyline points="5 12 12 5 19 12" />
+                  </svg>
+                )}
               </button>
             </div>
           </div>
