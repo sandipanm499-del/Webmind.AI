@@ -170,20 +170,7 @@ export default function App() {
   const textareaRef = useRef<HTMLTextAreaElement>(null);
   const abortCtrlRef = useRef<AbortController | null>(null);
 
-  // Keep the active chat in the chat list in sync with the live conversation
-  useEffect(() => {
-    if (history.length === 0) return;
-    if (activeRef.current === null) {
-      const id = String(Date.now());
-      const first = history.find(m => m.role === 'user')?.content || 'New chat';
-      activeRef.current = id;
-      setActiveId(id);
-      setChats(prev => [{ id, title: first.slice(0, 40), msgs: history }, ...prev]);
-    } else {
-      const id = activeRef.current;
-      setChats(prev => prev.map(c => (c.id === id ? { ...c, msgs: history } : c)));
-    }
-  }, [history]);
+  // Persist chats whenever chats collection changes
 
   // Persist chats
   useEffect(() => {
@@ -256,7 +243,7 @@ export default function App() {
     if (!busy) {
       scrollToBottom(false);
     }
-  }, [chats, activeId]);
+  }, [activeId]);
 
   // Real-time Text-to-Speech Engine
   const stopSpeech = () => {
@@ -320,6 +307,13 @@ export default function App() {
     abortCtrlRef.current = ctrl;
     setBusy(true);
 
+    let currentId = activeRef.current;
+    if (!currentId) {
+      currentId = String(Date.now());
+      activeRef.current = currentId;
+      setActiveId(currentId);
+    }
+
     const userMsg: ChatMessageItem = { role: 'user', content: trimmed };
     const botPlaceholder: ChatMessageItem = {
       role: 'assistant',
@@ -334,6 +328,15 @@ export default function App() {
     setInputVal('');
     isPinnedToBottomRef.current = true;
     scrollToBottom(true);
+
+    // Sync initial prompt to chats list
+    setChats(prev => {
+      const exists = prev.some(c => c.id === currentId);
+      if (exists) {
+        return prev.map(c => (c.id === currentId ? { ...c, msgs: newHistory } : c));
+      }
+      return [{ id: currentId, title: trimmed.slice(0, 40), msgs: newHistory }, ...prev];
+    });
 
     if (textareaRef.current) {
       textareaRef.current.style.height = 'auto';
@@ -427,58 +430,80 @@ export default function App() {
 
       if (!answer) throw new Error('No answer came back. Try again.');
 
+      const finalAssistantMsg: ChatMessageItem = {
+        role: 'assistant',
+        content: answer,
+        sources,
+        status: '',
+        promptReference: trimmed,
+      };
+
       setHistory(prev => {
         const updated = [...prev];
         const last = updated[updated.length - 1];
         if (last && last.role === 'assistant') {
-          updated[updated.length - 1] = {
-            role: 'assistant',
-            content: answer,
-            sources,
-            status: '',
-            promptReference: trimmed,
-          };
+          updated[updated.length - 1] = finalAssistantMsg;
         }
         return updated;
       });
+
+      // Update chats list once stream is fully finished
+      setChats(prev =>
+        prev.map(c => {
+          if (c.id === currentId) {
+            const msgs = [...c.msgs];
+            if (msgs.length > 0 && msgs[msgs.length - 1].role === 'assistant') {
+              msgs[msgs.length - 1] = finalAssistantMsg;
+            } else {
+              msgs.push(finalAssistantMsg);
+            }
+            return { ...c, msgs };
+          }
+          return c;
+        })
+      );
+
       scrollToBottom(false);
 
       if (autoVoice && answer) {
         speakShortBrief(trimmed, answer, botMsgIndex);
       }
     } catch (err: any) {
-      if (err.name === 'AbortError' && answer) {
-        setHistory(prev => {
-          const updated = [...prev];
-          const last = updated[updated.length - 1];
-          if (last && last.role === 'assistant') {
-            updated[updated.length - 1] = {
-              ...last,
-              content: answer,
-              sources,
-              status: '',
-              promptReference: trimmed,
-            };
-          }
-          return updated;
-        });
-      } else {
-        const errMsg = err.name === 'AbortError' ? 'Stopped.' : `⚠️ ${err.message || 'Something went wrong.'}`;
-        setHistory(prev => {
-          const updated = [...prev];
-          const last = updated[updated.length - 1];
-          if (last && last.role === 'assistant') {
-            updated[updated.length - 1] = {
+      const isAbort = err.name === 'AbortError';
+      const finalBotMsg: ChatMessageItem =
+        isAbort && answer
+          ? { role: 'assistant', content: answer, sources, status: '', promptReference: trimmed }
+          : {
               role: 'assistant',
-              content: errMsg,
+              content: isAbort ? 'Stopped.' : `⚠️ ${err.message || 'Something went wrong.'}`,
               sources: [],
               status: '',
               promptReference: trimmed,
             };
+
+      setHistory(prev => {
+        const updated = [...prev];
+        const last = updated[updated.length - 1];
+        if (last && last.role === 'assistant') {
+          updated[updated.length - 1] = finalBotMsg;
+        }
+        return updated;
+      });
+
+      setChats(prev =>
+        prev.map(c => {
+          if (c.id === currentId) {
+            const msgs = [...c.msgs];
+            if (msgs.length > 0 && msgs[msgs.length - 1].role === 'assistant') {
+              msgs[msgs.length - 1] = finalBotMsg;
+            } else {
+              msgs.push(finalBotMsg);
+            }
+            return { ...c, msgs };
           }
-          return updated;
-        });
-      }
+          return c;
+        })
+      );
     } finally {
       setBusy(false);
       abortCtrlRef.current = null;
