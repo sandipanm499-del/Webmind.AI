@@ -13,6 +13,14 @@ export type QueryIntent =
   | 'pros_cons'
   | 'general';
 
+export interface RelatedImage {
+  url: string;
+  title: string;
+  sourceUrl?: string;
+  width?: number;
+  height?: number;
+}
+
 export interface SearchResultSource {
   id: number;
   title: string;
@@ -66,6 +74,7 @@ export interface SearchSynthesis {
   sections: SynthesisSection[];
   comparisonData?: ComparisonData;
   sources: SearchResultSource[];
+  images?: RelatedImage[];
   relatedQueries: string[];
   topKeywords: string[];
   metrics: SynthesisMetrics;
@@ -82,3 +91,14 @@ export interface ChatMessage {
 }
 
 export type SummaryLength = 'concise' | 'balanced' | 'comprehensive';
+
+export interface ChatAttachment {
+  id: string;
+  name: string;
+  size: number;
+  type: 'image' | 'file';
+  mimeType: string;
+  dataUrl?: string;
+  textContent?: string;
+  dimensions?: { width: number; height: number };
+}

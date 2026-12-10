@@ -3,7 +3,12 @@
  * SPDX-License-Identifier: Apache-2.0
  */
 
-import React, { useState, useEffect, useRef } from 'react';
+import React, { useState, useEffect, useRef, useCallback } from 'react';
+import { AtomLogo, ColorAnimationMode } from './components/AtomLogo.tsx';
+import { RelatedImage, ChatAttachment } from './types.ts';
+import { AddToChatModal } from './components/AddToChatModal.tsx';
+import { CameraViewfinderModal } from './components/CameraViewfinderModal.tsx';
+import { ImageLightboxModal } from './components/ImageLightboxModal.tsx';
 
 interface SourceItem {
   id: number;
@@ -15,7 +20,9 @@ interface SourceItem {
 interface ChatMessageItem {
   role: 'user' | 'assistant';
   content: string;
+  attachments?: ChatAttachment[];
   sources?: SourceItem[];
+  images?: RelatedImage[];
   status?: string;
   promptReference?: string;
 }
@@ -34,6 +41,13 @@ const esc = (s: string) =>
 
 const safeSources = (list: any): SourceItem[] =>
   (Array.isArray(list) ? list : []).filter(s => s && typeof s.url === 'string' && /^https?:\/\//i.test(s.url));
+
+function formatBytes(bytes: number): string {
+  if (!bytes) return '0 B';
+  if (bytes < 1024) return `${bytes} B`;
+  if (bytes < 1024 * 1024) return `${(bytes / 1024).toFixed(1)} KB`;
+  return `${(bytes / (1024 * 1024)).toFixed(1)} MB`;
+}
 
 // Formulate a clean, short spoken briefing of the prompt & direct output
 function getShortSpokenBrief(promptText: string, botContent: string): string {
@@ -55,20 +69,13 @@ function getShortSpokenBrief(promptText: string, botContent: string): string {
 }
 
 // Minimal, escape-first markdown parser
-function renderMarkdown(text: string, sources: SourceItem[] = []): string {
-  const cite = (n: string) => {
-    const s = sources.find(x => x.id === +n);
-    return s
-      ? `<a class="cite" href="${esc(s.url)}" target="_blank" rel="noopener noreferrer" title="${esc(s.domain)}">${n}</a>`
-      : `[${n}]`;
-  };
-
+function renderMarkdown(text: string): string {
   const inline = (t: string) =>
     esc(t)
       .replace(/\*\*(.+?)\*\*/g, '<strong>$1</strong>')
       .replace(/`(.+?)`/g, '<code>$1</code>')
       .replace(/\[([^\]]+)\]\((https?:\/\/[^\s)]+)\)/g, '<a href="$2" target="_blank" rel="noopener noreferrer">$1</a>')
-      .replace(/\[(\d+)\]/g, (_, n) => cite(n));
+      .replace(/\[\d+\]/g, ''); // Hide/strip source citation brackets
 
   const out: string[] = [];
   let list = false;
@@ -166,9 +173,116 @@ export default function App() {
     return 'youthful';
   });
 
+  const [animMode, setAnimMode] = useState<ColorAnimationMode>(() => {
+    try {
+      const saved = localStorage.getItem('webmind-anim-mode');
+      if (
+        saved === 'video-match' ||
+        saved === 'monochrome' ||
+        saved === 'gerua' ||
+        saved === 'chromatic' ||
+        saved === 'aurora' ||
+        saved === 'neon' ||
+        saved === 'solar'
+      ) {
+        return saved;
+      }
+    } catch {
+      // Ignore
+    }
+    return 'video-match';
+  });
+
+  useEffect(() => {
+    try {
+      localStorage.setItem('webmind-anim-mode', animMode);
+    } catch {
+      // Ignore
+    }
+  }, [animMode]);
+
   const feedRef = useRef<HTMLElement>(null);
   const textareaRef = useRef<HTMLTextAreaElement>(null);
   const abortCtrlRef = useRef<AbortController | null>(null);
+
+  // Attachments and Modal state
+  const [attachments, setAttachments] = useState<ChatAttachment[]>([]);
+  const [isAddModalOpen, setIsAddModalOpen] = useState(false);
+  const [isCameraModalOpen, setIsCameraModalOpen] = useState(false);
+  const [isListening, setIsListening] = useState(false);
+  const [lightboxImage, setLightboxImage] = useState<{ url: string; title: string } | null>(null);
+
+  const speechRecRef = useRef<any>(null);
+
+  const stopListening = useCallback(() => {
+    if (speechRecRef.current) {
+      try {
+        speechRecRef.current.stop();
+      } catch {}
+      speechRecRef.current = null;
+    }
+    setIsListening(false);
+  }, []);
+
+  const handleToggleVoice = useCallback(() => {
+    if (isListening) {
+      stopListening();
+      return;
+    }
+
+    const SpeechRec = (window as any).SpeechRecognition || (window as any).webkitSpeechRecognition;
+
+    if (!SpeechRec) {
+      alert('Speech recognition is not supported in this browser. Please try Chrome, Edge, or Safari.');
+      return;
+    }
+
+    try {
+      const rec = new SpeechRec();
+      rec.continuous = true;
+      rec.interimResults = true;
+      rec.lang = navigator.language || 'en-US';
+
+      rec.onstart = () => {
+        setIsListening(true);
+      };
+
+      rec.onresult = (event: any) => {
+        let transcript = '';
+        for (let i = 0; i < event.results.length; i++) {
+          transcript += event.results[i][0].transcript;
+        }
+        if (transcript) {
+          setInputVal(transcript);
+          if (textareaRef.current) {
+            textareaRef.current.style.height = 'auto';
+            textareaRef.current.style.height = `${Math.min(textareaRef.current.scrollHeight, 180)}px`;
+          }
+        }
+      };
+
+      rec.onerror = (e: any) => {
+        console.warn('Speech recognition error:', e.error);
+        setIsListening(false);
+      };
+
+      rec.onend = () => {
+        setIsListening(false);
+      };
+
+      speechRecRef.current = rec;
+      rec.start();
+    } catch (err) {
+      console.warn('Failed to start speech recognition:', err);
+      setIsListening(false);
+    }
+  }, [isListening, stopListening]);
+
+  useEffect(() => {
+    return () => {
+      stopListening();
+    };
+  }, [stopListening]);
 
   // Persist chats whenever chats collection changes
 
@@ -297,11 +411,13 @@ export default function App() {
     window.speechSynthesis.speak(utterance);
   };
 
-  const handleAsk = async (text: string) => {
+  const handleAsk = async (text: string, currentAttachments?: ChatAttachment[]) => {
     const trimmed = text.trim();
-    if (!trimmed || busy) return;
+    const hasAttachments = !!(currentAttachments && currentAttachments.length > 0);
+    if ((!trimmed && !hasAttachments) || busy) return;
 
     stopSpeech();
+    stopListening();
 
     const ctrl = new AbortController();
     abortCtrlRef.current = ctrl;
@@ -314,18 +430,24 @@ export default function App() {
       setActiveId(currentId);
     }
 
-    const userMsg: ChatMessageItem = { role: 'user', content: trimmed };
+    const effectiveText = trimmed || (hasAttachments ? `Analyze attached ${currentAttachments!.map(a => a.name).join(', ')}` : '');
+    const userMsg: ChatMessageItem = {
+      role: 'user',
+      content: effectiveText,
+      attachments: hasAttachments ? [...currentAttachments!] : undefined,
+    };
     const botPlaceholder: ChatMessageItem = {
       role: 'assistant',
       content: '',
       sources: [],
-      status: 'Thinking…',
-      promptReference: trimmed,
+      status: '',
+      promptReference: effectiveText,
     };
 
     const newHistory = [...history, userMsg, botPlaceholder];
     setHistory(newHistory);
     setInputVal('');
+    setAttachments([]);
     isPinnedToBottomRef.current = true;
     scrollToBottom(true);
 
@@ -335,7 +457,7 @@ export default function App() {
       if (exists) {
         return prev.map(c => (c.id === currentId ? { ...c, msgs: newHistory } : c));
       }
-      return [{ id: currentId, title: trimmed.slice(0, 40), msgs: newHistory }, ...prev];
+      return [{ id: currentId, title: effectiveText.slice(0, 40), msgs: newHistory }, ...prev];
     });
 
     if (textareaRef.current) {
@@ -344,6 +466,7 @@ export default function App() {
 
     let answer = '';
     let sources: SourceItem[] = [];
+    let images: RelatedImage[] = [];
     const botMsgIndex = newHistory.length - 1;
 
     try {
@@ -352,7 +475,19 @@ export default function App() {
         signal: ctrl.signal,
         headers: { 'content-type': 'application/json' },
         body: JSON.stringify({
-          messages: [...history, userMsg].map(({ role, content }) => ({ role, content })),
+          messages: [...history, userMsg].map(({ role, content, attachments: atts }) => ({
+            role,
+            content,
+            attachments: atts?.map(a => ({
+              id: a.id,
+              name: a.name,
+              size: a.size,
+              type: a.type,
+              mimeType: a.mimeType,
+              textContent: a.textContent,
+              dimensions: a.dimensions,
+            })),
+          })),
         }),
       });
 
@@ -396,6 +531,17 @@ export default function App() {
               return updated;
             });
             scrollToBottom(false);
+          } else if (ev === 'images') {
+            images = Array.isArray(data) ? data : [];
+            setHistory(prev => {
+              const updated = [...prev];
+              const last = updated[updated.length - 1];
+              if (last && last.role === 'assistant') {
+                updated[updated.length - 1] = { ...last, images };
+              }
+              return updated;
+            });
+            scrollToBottom(false);
           } else if (ev === 'sources') {
             sources = safeSources(data);
             setHistory(prev => {
@@ -434,6 +580,7 @@ export default function App() {
         role: 'assistant',
         content: answer,
         sources,
+        images,
         status: '',
         promptReference: trimmed,
       };
@@ -524,14 +671,14 @@ export default function App() {
       handleStop();
       return;
     }
-    handleAsk(inputVal);
+    handleAsk(inputVal, attachments);
   };
 
   const handleKeyDown = (e: React.KeyboardEvent<HTMLTextAreaElement>) => {
     if (e.key === 'Enter' && !e.shiftKey && !e.nativeEvent.isComposing) {
       e.preventDefault();
       if (!busy) {
-        handleAsk(inputVal);
+        handleAsk(inputVal, attachments);
       }
     }
   };
@@ -600,7 +747,7 @@ export default function App() {
       {/* Sidebar */}
       <aside className={`side ${sideOpen ? 'open' : ''}`}>
         <div className="side-top">
-          <span className="logo">✦</span>
+          <AtomLogo size="sm" animMode={animMode} className="sidebar-atom" />
           <span className="wm">
             WebMind <b>AI</b>
           </span>
@@ -673,6 +820,22 @@ export default function App() {
 
           <div className="hdr-controls">
             <select
+              className="color-anim-select"
+              value={animMode}
+              onChange={e => setAnimMode(e.target.value as ColorAnimationMode)}
+              title="Quantum Color Animation Style"
+              aria-label="Quantum Color Animation Style"
+            >
+              <option value="video-match">✨ Cooking Quantum (Video)</option>
+              <option value="gerua">🔥 Gerua (Saffron)</option>
+              <option value="monochrome">🖤 Classic Ink (Monochrome)</option>
+              <option value="chromatic">🌈 Chromatic</option>
+              <option value="aurora">🌌 Aurora</option>
+              <option value="neon">⚡ Neon</option>
+              <option value="solar">☀️ Solar</option>
+            </select>
+
+            <select
               className="voice-select"
               value={voiceAge}
               onChange={e => {
@@ -732,10 +895,10 @@ export default function App() {
           <div className="col">
             {history.length === 0 ? (
               <div className="hero" id="hero">
-                <h1>
-                  <span className="spark">✦</span>
-                  {greeting()}
-                </h1>
+                <div className="hero-emblem-wrap">
+                  <AtomLogo size="xl" animMode={animMode} isSpinning={busy} glow />
+                </div>
+                <h1>{greeting()}</h1>
                 <p>Ask anything. I answer from general knowledge and search the web when you need current information.</p>
                 <div className="chips">
                   {STARTER_CHIPS.map(chipText => (
@@ -750,14 +913,46 @@ export default function App() {
                 if (msg.role === 'user') {
                   return (
                     <div key={idx} className="msg user">
-                      <div className="bubble">{msg.content}</div>
+                      <div className="bubble">
+                        {msg.attachments && msg.attachments.length > 0 && (
+                          <div className="msg-attachments-container">
+                            {msg.attachments.map(att => (
+                              <div key={att.id} className={`msg-att-item ${att.type}`}>
+                                {att.type === 'image' && att.dataUrl ? (
+                                  <div
+                                    className="msg-att-img-card"
+                                    onClick={() => setLightboxImage({ url: att.dataUrl!, title: att.name })}
+                                    title="Click to view full image"
+                                  >
+                                    <img src={att.dataUrl} alt={att.name} />
+                                    <div className="msg-att-zoom-badge">
+                                      <svg width="13" height="13" viewBox="0 0 24 24" fill="none" stroke="currentColor" strokeWidth="2.5">
+                                        <circle cx="11" cy="11" r="8" />
+                                        <line x1="21" y1="21" x2="16.65" y2="16.65" />
+                                      </svg>
+                                    </div>
+                                  </div>
+                                ) : (
+                                  <div className="msg-att-file-card">
+                                    <span className="msg-file-icon">📄</span>
+                                    <div className="msg-file-info">
+                                      <span className="msg-file-name">{att.name}</span>
+                                      <span className="msg-file-size">{formatBytes(att.size)}</span>
+                                    </div>
+                                  </div>
+                                )}
+                              </div>
+                            ))}
+                          </div>
+                        )}
+                        {msg.content && <div className="msg-user-text">{msg.content}</div>}
+                      </div>
                     </div>
                   );
                 }
 
                 const sources = msg.sources || [];
                 const isLatest = idx === history.length - 1;
-                const showStatus = isLatest && !!msg.status;
                 const isSpeakingThis = speakingIndex === idx;
 
                 let promptText = msg.promptReference || '';
@@ -767,63 +962,56 @@ export default function App() {
 
                 return (
                   <div key={idx} className="msg bot">
-                    <div className="avatar">✦</div>
+                    <div className="avatar">
+                      <AtomLogo
+                        size="sm"
+                        animMode={animMode}
+                        isSpinning={busy && isLatest}
+                        glow={isLatest}
+                      />
+                    </div>
                     <div className="card">
-                      {showStatus && (
-                        <div className="status">
-                          <i className="spin" />
-                          <span>{msg.status}</span>
+                      {msg.content ? (
+                        <div className="body">
+                          <span dangerouslySetInnerHTML={{ __html: renderMarkdown(msg.content) }} />
+                          {busy && isLatest && <span className="cursor-blink" aria-hidden="true" />}
+                        </div>
+                      ) : (
+                        busy && isLatest && (
+                          <div className="body">
+                            <span className="cursor-blink" aria-hidden="true" />
+                          </div>
+                        )
+                      )}
+
+                      {msg.images && msg.images.length > 0 && (
+                        <div className="related-images-row">
+                          {msg.images.map((img, iIdx) => (
+                            <a
+                              key={iIdx}
+                              href={img.sourceUrl || img.url}
+                              target="_blank"
+                              rel="noopener noreferrer"
+                              className="related-image-item"
+                              title={`${img.title} (Click to open full web image)`}
+                            >
+                              <img
+                                src={img.url}
+                                alt={img.title}
+                                loading="lazy"
+                                onError={e => {
+                                  (e.currentTarget.parentElement as HTMLElement).style.display = 'none';
+                                }}
+                              />
+                              <div className="image-overlay-title">
+                                <span>{img.title}</span>
+                              </div>
+                            </a>
+                          ))}
                         </div>
                       )}
 
                       {msg.content && (
-                        <div className="body">
-                          <span dangerouslySetInnerHTML={{ __html: renderMarkdown(msg.content, sources) }} />
-                          {busy && isLatest && <span className="cursor-blink" aria-hidden="true" />}
-                        </div>
-                      )}
-
-                      {sources.length > 0 && (
-                        <div className="compact-sources">
-                          <div className="compact-sources-head">
-                            <svg width="12" height="12" viewBox="0 0 24 24" fill="none" stroke="currentColor" strokeWidth="2" strokeLinecap="round" strokeLinejoin="round">
-                              <circle cx="12" cy="12" r="10" />
-                              <line x1="2" y1="12" x2="22" y2="12" />
-                              <path d="M12 2a15.3 15.3 0 0 1 4 10 15.3 15.3 0 0 1-4 10 15.3 15.3 0 0 1 4-10z" />
-                            </svg>
-                            <span>Sources</span>
-                            <span className="compact-sources-count">{sources.length}</span>
-                          </div>
-                          <div className="compact-sources-list">
-                            {sources.map(s => {
-                              const cleanDomain = (s.domain || '').replace(/^www\./, '');
-                              return (
-                                <a
-                                  key={s.id}
-                                  className="compact-source-chip"
-                                  href={s.url}
-                                  target="_blank"
-                                  rel="noopener noreferrer"
-                                  title={`${s.title || cleanDomain} (${s.url})`}
-                                >
-                                  <span className="source-index">{s.id}</span>
-                                  <img
-                                    src={`https://www.google.com/s2/favicons?domain=${encodeURIComponent(cleanDomain)}&sz=32`}
-                                    alt=""
-                                    className="source-fav"
-                                    onError={e => {
-                                      (e.currentTarget as HTMLElement).style.display = 'none';
-                                    }}
-                                  />
-                                  <span className="source-name">{cleanDomain || s.title}</span>
-                                </a>
-                              );
-                            })}
-                          </div>
-                        </div>
-                      )}
-
-                      {msg.content && !showStatus && (
                         <div className="card-actions">
                           <button
                             type="button"
@@ -866,7 +1054,54 @@ export default function App() {
         {/* Message Input Form */}
         <form id="form" onSubmit={handleSubmit}>
           <div className="box">
+            {/* Attachment preview chips above input */}
+            {attachments.length > 0 && (
+              <div className="prompt-attachments-bar">
+                {attachments.map(att => (
+                  <div key={att.id} className={`prompt-att-chip ${att.type}`}>
+                    {att.type === 'image' && att.dataUrl ? (
+                      <img
+                        src={att.dataUrl}
+                        alt={att.name}
+                        className="prompt-chip-thumb"
+                        onClick={() => setLightboxImage({ url: att.dataUrl!, title: att.name })}
+                        title="View photo"
+                      />
+                    ) : (
+                      <span className="prompt-chip-doc-icon">📄</span>
+                    )}
+                    <span className="prompt-chip-name" title={att.name}>
+                      {att.name}
+                    </span>
+                    <button
+                      type="button"
+                      className="prompt-chip-remove"
+                      onClick={() => setAttachments(prev => prev.filter(a => a.id !== att.id))}
+                      title="Remove"
+                      aria-label="Remove attachment"
+                    >
+                      ✕
+                    </button>
+                  </div>
+                ))}
+              </div>
+            )}
+
             <div className="input-row">
+              {/* Left Circle Button: "+" (Camera, Photos, Files) */}
+              <button
+                type="button"
+                className="prompt-circle-btn plus-btn"
+                onClick={() => setIsAddModalOpen(true)}
+                title="Add to chat (Camera, Photos, Files)"
+                aria-label="Add to chat"
+              >
+                <svg width="20" height="20" viewBox="0 0 24 24" fill="none" stroke="currentColor" strokeWidth="2.3" strokeLinecap="round">
+                  <line x1="12" y1="5" x2="12" y2="19" />
+                  <line x1="5" y1="12" x2="19" y2="12" />
+                </svg>
+              </button>
+
               <textarea
                 ref={textareaRef}
                 id="input"
@@ -874,33 +1109,77 @@ export default function App() {
                 value={inputVal}
                 onChange={handleInputChange}
                 onKeyDown={handleKeyDown}
-                placeholder="Ask anything…"
+                placeholder={isListening ? 'Listening… speak now' : 'Ask anything…'}
                 aria-label="Message"
               />
-              <button
-                id="send"
-                type="submit"
-                disabled={!busy && !inputVal.trim()}
-                aria-label={busy ? 'Stop generating' : 'Send message'}
-                title={busy ? 'Stop generating' : 'Send message (Enter)'}
-              >
-                {busy ? (
-                  <svg width="12" height="12" viewBox="0 0 24 24" fill="currentColor">
-                    <rect x="5" y="5" width="14" height="14" rx="2" />
+
+              <div className="input-actions-right">
+                {/* Right Circle Button: Voice waveform */}
+                <button
+                  type="button"
+                  className={`prompt-circle-btn voice-waveform-btn ${isListening ? 'listening' : ''}`}
+                  onClick={handleToggleVoice}
+                  title={isListening ? 'Listening… tap to stop' : 'Voice input (Speech to Text)'}
+                  aria-label="Voice input"
+                >
+                  <svg width="20" height="20" viewBox="0 0 24 24" fill="none" stroke="currentColor" strokeWidth="2.2" strokeLinecap="round">
+                    <line x1="4" y1="9" x2="4" y2="15" className="wave-bar bar-1" />
+                    <line x1="8" y1="5" x2="8" y2="19" className="wave-bar bar-2" />
+                    <line x1="12" y1="2" x2="12" y2="22" className="wave-bar bar-3" />
+                    <line x1="16" y1="7" x2="16" y2="17" className="wave-bar bar-4" />
+                    <line x1="20" y1="10" x2="20" y2="14" className="wave-bar bar-5" />
                   </svg>
-                ) : (
-                  <svg width="18" height="18" viewBox="0 0 24 24" fill="none" stroke="currentColor" strokeWidth="2.5" strokeLinecap="round" strokeLinejoin="round">
-                    <line x1="12" y1="19" x2="12" y2="5" />
-                    <polyline points="5 12 12 5 19 12" />
-                  </svg>
+                </button>
+
+                {/* Send / Stop button */}
+                {(inputVal.trim() || attachments.length > 0 || busy) && (
+                  <button
+                    id="send"
+                    type="submit"
+                    disabled={!busy && !inputVal.trim() && attachments.length === 0}
+                    aria-label={busy ? 'Stop generating' : 'Send message'}
+                    title={busy ? 'Stop generating' : 'Send message (Enter)'}
+                  >
+                    {busy ? (
+                      <svg width="12" height="12" viewBox="0 0 24 24" fill="currentColor">
+                        <rect x="5" y="5" width="14" height="14" rx="2" />
+                      </svg>
+                    ) : (
+                      <svg width="18" height="18" viewBox="0 0 24 24" fill="none" stroke="currentColor" strokeWidth="2.5" strokeLinecap="round" strokeLinejoin="round">
+                        <line x1="12" y1="19" x2="12" y2="5" />
+                        <polyline points="5 12 12 5 19 12" />
+                      </svg>
+                    )}
+                  </button>
                 )}
-              </button>
+              </div>
             </div>
           </div>
         </form>
 
-        <p className="note">WebMind AI can make mistakes. Check the sources for anything important.</p>
+        <p className="note">WebMind AI can make mistakes. Verify important information.</p>
       </div>
+
+      {/* Modals for Add to Chat, Camera Viewfinder, and Image Lightbox */}
+      <AddToChatModal
+        isOpen={isAddModalOpen}
+        onClose={() => setIsAddModalOpen(false)}
+        onAddAttachments={(newAtts) => setAttachments(prev => [...prev, ...newAtts])}
+        onRequestCameraViewfinder={() => setIsCameraModalOpen(true)}
+      />
+
+      <CameraViewfinderModal
+        isOpen={isCameraModalOpen}
+        onClose={() => setIsCameraModalOpen(false)}
+        onCapture={(att) => setAttachments(prev => [...prev, att])}
+      />
+
+      <ImageLightboxModal
+        isOpen={!!lightboxImage}
+        imageUrl={lightboxImage?.url || null}
+        imageTitle={lightboxImage?.title}
+        onClose={() => setLightboxImage(null)}
+      />
     </>
   );
 }

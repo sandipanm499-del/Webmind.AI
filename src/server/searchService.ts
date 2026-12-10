@@ -3,7 +3,7 @@
  * SPDX-License-Identifier: Apache-2.0
  */
 
-import { SearchResultSource, SearchSynthesis } from '../types.ts';
+import { RelatedImage, SearchResultSource, SearchSynthesis } from '../types.ts';
 import { cleanHtmlText, decodeHtmlEntities, synthesizeSearchResults } from './nlpEngine.ts';
 
 interface GoogleNewsItem {
@@ -337,6 +337,94 @@ async function fetchPageParagraphs(url: string): Promise<string> {
   }
 }
 
+// Fetch related high-quality web images from Wikipedia & Wikimedia Commons
+export async function fetchRelatedWebImages(query: string, titles: string[] = []): Promise<RelatedImage[]> {
+  const queryWords = query.toLowerCase().split(/\s+/).filter(w => w.length > 2);
+  const images: RelatedImage[] = [];
+  const seenUrls = new Set<string>();
+
+  // 1. Wikipedia PageImages (Lead image of matching Wikipedia articles)
+  if (titles && titles.length > 0) {
+    try {
+      const url = `https://en.wikipedia.org/w/api.php?action=query&prop=pageimages&piprop=thumbnail|original&pithumbsize=800&redirects=1&titles=${encodeURIComponent(titles.slice(0, 5).join('|'))}&format=json`;
+      const res = await fetch(url, {
+        headers: { 'User-Agent': 'WebMindKnowledgeBot/1.0' },
+        signal: AbortSignal.timeout(3000),
+      });
+      if (res.ok) {
+        const data = await res.json();
+        for (const page of Object.values(data.query?.pages || {}) as any[]) {
+          const imgUrl = page.thumbnail?.source || page.original?.source;
+          if (imgUrl && !seenUrls.has(imgUrl) && /\.(jpe?g|png|webp|svg)(\?|$)/i.test(imgUrl)) {
+            seenUrls.add(imgUrl);
+            images.push({
+              url: imgUrl,
+              title: page.title,
+              sourceUrl: `https://en.wikipedia.org/wiki/${encodeURIComponent(page.title.replace(/\s+/g, '_'))}`,
+            });
+          }
+        }
+      }
+    } catch {
+      // Ignore
+    }
+  }
+
+  // 2. Wikimedia Commons File Search for real diagrams and topic photos
+  try {
+    const url = `https://commons.wikimedia.org/w/api.php?action=query&generator=search&gsrsearch=${encodeURIComponent(query)}&gsrnamespace=6&gsrlimit=12&prop=imageinfo&iiprop=url|size&iiurlwidth=800&format=json`;
+    const res = await fetch(url, {
+      headers: { 'User-Agent': 'WebMindKnowledgeBot/1.0' },
+      signal: AbortSignal.timeout(3500),
+    });
+    if (res.ok) {
+      const data = await res.json();
+      const scored: { img: RelatedImage; score: number }[] = [];
+
+      for (const page of Object.values(data.query?.pages || {}) as any[]) {
+        const info = page.imageinfo?.[0];
+        const imgUrl = info?.thumburl || info?.url;
+        const rawTitle = page.title || '';
+        if (!imgUrl || seenUrls.has(imgUrl)) continue;
+        if (!/\.(jpe?g|png|webp|svg)(\?|$)/i.test(imgUrl)) continue;
+        if (/(icon|flag_of|symbol|button|logo|placeholder|badge|ogg|oga)/i.test(rawTitle)) continue;
+
+        const cleanTitle = rawTitle.replace(/^File:/i, '').replace(/\.[^.]+$/, '').replace(/_/g, ' ');
+        let score = 0;
+        const lower = cleanTitle.toLowerCase();
+        for (const w of queryWords) {
+          if (lower.includes(w)) score += 3;
+        }
+        for (const t of titles) {
+          if (lower.includes(t.toLowerCase())) score += 5;
+        }
+
+        if (score >= 2) {
+          seenUrls.add(imgUrl);
+          scored.push({
+            img: {
+              url: imgUrl,
+              title: cleanTitle,
+              sourceUrl: `https://commons.wikimedia.org/wiki/${encodeURIComponent(rawTitle.replace(/\s+/g, '_'))}`,
+            },
+            score,
+          });
+        }
+      }
+
+      scored.sort((a, b) => b.score - a.score);
+      for (const s of scored) {
+        if (images.length >= 4) break;
+        images.push(s.img);
+      }
+    }
+  } catch {
+    // Ignore
+  }
+
+  return images.slice(0, 4);
+}
+
 // Comprehensive Search & Synthesis Orchestrator
 export async function executeSearchAndSummarize(query: string): Promise<SearchSynthesis> {
   const startTimeMs = performance.now();
@@ -375,6 +463,11 @@ export async function executeSearchAndSummarize(query: string): Promise<SearchSy
     searchDuckDuckGo(cleanedQuery || rawQuery),
     fetchGoogleSuggestions(cleanedQuery || rawQuery),
   ]);
+
+  const wikiTitles = wikiItems.map(w => w.title);
+
+  // Fetch related web images concurrently
+  const relatedImages = await fetchRelatedWebImages(cleanedQuery || rawQuery, [...extraTargets, ...wikiTitles]);
 
   const sources: SearchResultSource[] = [];
   let sourceCounter = 1;
@@ -472,6 +565,8 @@ export async function executeSearchAndSummarize(query: string): Promise<SearchSy
     instantAnswer: instantAnswerPayload,
     startTimeMs,
   });
+
+  synthesis.images = relatedImages;
 
   return synthesis;
 }

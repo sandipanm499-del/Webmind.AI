@@ -6,10 +6,11 @@
 import express from 'express';
 import { executeSearchAndSummarize, fetchGoogleSuggestions } from './searchService.ts';
 import { handleConversationalChitChat, createChitChatSynthesis } from './conversationalEngine.ts';
+import { analyzeAttachments } from './attachmentAnalyzer.ts';
 
 export const app = express();
 
-app.use(express.json());
+app.use(express.json({ limit: '25mb' }));
 
 // Health check endpoint
 app.get('/api/health', (_req, res) => {
@@ -80,11 +81,33 @@ app.post('/api/chat', async (req, res) => {
       return res.end();
     }
 
-    const lastUserMsg = [...messages].reverse().find((m: any) => m.role === 'user')?.content || '';
+    const lastUserObj = [...messages].reverse().find((m: any) => m.role === 'user');
+    const lastUserMsg = lastUserObj?.content || '';
+    const attachments = lastUserObj?.attachments || req.body?.attachments || [];
     const trimmed = String(lastUserMsg).trim();
 
-    if (!trimmed) {
+    if (!trimmed && (!attachments || attachments.length === 0)) {
       sendEvent('error', { text: 'Empty message' });
+      return res.end();
+    }
+
+    // Process attached files or images if present
+    const attachmentAnalysis = attachments && attachments.length > 0
+      ? analyzeAttachments(attachments, trimmed)
+      : '';
+
+    // If query is ONLY attachments with no explicit question
+    if (attachmentAnalysis && (!trimmed || /^(analyze|explain|summarize|read|check|what is this|attachment|image|file|photo)/i.test(trimmed))) {
+      sendEvent('status', { text: '' });
+      let answer = attachmentAnalysis;
+      if (trimmed && !/^(analyze|explain|summarize)/i.test(trimmed)) {
+        answer = `I have analyzed your attachment:\n\n${attachmentAnalysis}`;
+      }
+      const tokens = answer.split(/(\s+)/);
+      for (const token of tokens) {
+        sendEvent('token', { text: token });
+        await new Promise(r => setTimeout(r, 12));
+      }
       return res.end();
     }
 
@@ -92,7 +115,11 @@ app.post('/api/chat', async (req, res) => {
     const chitChat = handleConversationalChitChat(trimmed);
     if (chitChat) {
       sendEvent('status', { text: '' });
-      const tokens = chitChat.reply.split(/(\s+)/);
+      let replyText = chitChat.reply;
+      if (attachmentAnalysis) {
+        replyText += `\n\n${attachmentAnalysis}`;
+      }
+      const tokens = replyText.split(/(\s+)/);
       for (const token of tokens) {
         sendEvent('token', { text: token });
         await new Promise(r => setTimeout(r, 16));
@@ -101,7 +128,7 @@ app.post('/api/chat', async (req, res) => {
     }
 
     // 2. Real query: search & extract facts
-    sendEvent('status', { text: 'Searching the web…' });
+    sendEvent('status', { text: '' });
 
     const synthesis = await executeSearchAndSummarize(trimmed);
 
@@ -114,6 +141,9 @@ app.post('/api/chat', async (req, res) => {
     }));
 
     sendEvent('sources', sourcesSafe);
+    if (synthesis.images && synthesis.images.length > 0) {
+      sendEvent('images', synthesis.images);
+    }
     sendEvent('status', { text: '' });
 
     // Build coherent answer formatted for WebMind AI markdown parser
@@ -132,8 +162,7 @@ app.post('/api/chat', async (req, res) => {
     if (synthesis.keyTakeaways && synthesis.keyTakeaways.length > 0) {
       fullAnswer += `### Key Highlights\n`;
       synthesis.keyTakeaways.forEach(t => {
-        const cites = t.sourceIds.map(id => `[${id}]`).join('');
-        fullAnswer += `- ${t.text} ${cites}\n`;
+        fullAnswer += `- ${t.text}\n`;
       });
       fullAnswer += `\n`;
     }
@@ -143,6 +172,10 @@ app.post('/api/chat', async (req, res) => {
         fullAnswer += `- **${a.aspect}**: ${a.entityAValue} (vs ${a.entityBValue})\n`;
       });
       fullAnswer += `\n`;
+    }
+
+    if (attachmentAnalysis) {
+      fullAnswer += `\n---\n${attachmentAnalysis}\n`;
     }
 
     if (!fullAnswer.trim()) {
